@@ -1,10 +1,10 @@
 # 兼容性与诊断
 
-本机 Windows 11，OpenAI.Codex 26.1209.2770.0，内置 codex-cli 0.177.1，外部 0.164.0。仅验证这套组合。程序通过 Get-AppxPackage OpenAI.Codex 查找安装路径，使用 app/resources/codex.exe app-server 标准输入输出，实验握手。无需打开调试端口。未验证第三方客户端、远程会话、CLI 独立会话及便携 Codex。
+本机 Windows 11，OpenAI.Codex 26.1209.2770.0，内置 codex-cli 0.177.1，外部 0.164.0。0.3 另使用 OpenAI.Codex 26.1209.4107.0 内置的 codex-cli 0.177.3 做了隔离协议验证。程序通过 Get-AppxPackage OpenAI.Codex 查找安装路径，使用 app/resources/codex.exe app-server 标准输入输出，实验握手。无需打开调试端口。未验证第三方客户端、远程会话、CLI 独立会话及便携 Codex。
 
 | 依赖 | 验证和降级 |
 |---|---|
-| account/rateLimits/read | 需要 accountId、ordinaryUsageAllowed 及确定的额度池。值不可用时等待。拒绝仅根据重置时间放行 |
+| account/rateLimits/read | 需要 accountId、ordinaryUsageAllowed 及完整的相关窗口。缺少原始池 ID 时对所有可见池逐一核验，已记录的池或窗口缺失时等待。拒绝仅根据重置时间放行 |
 | thread/list、thread/read、thread/turns/list | 桌面顶层、未归档、openai 提供商。最新失败回合 ID 和错误类型必须一致 |
 | thread/goal/get、thread/queue/list | 任一查询失败时不提交。已排队则让客户端处理 |
 | thread/goal/set | 已存在的 Goal 仅传 threadId、status=active、origin=automatic。省略目标和预算，激活前后核对原目标、用量及同一失败回合。无明确回执时不重复激活 |

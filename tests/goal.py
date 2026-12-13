@@ -38,7 +38,7 @@ class Limited(Responses):
         super().do_POST()
 
 
-def run(cold, network=False):
+def run(cold, network=False, lose_activation=False):
     with ExitStack() as stack:
         root = Path(
             stack.enter_context(tempfile.TemporaryDirectory(prefix="pilot-goal-"))
@@ -151,6 +151,8 @@ def run(cold, network=False):
                 if method in ("thread/queue/add", "thread/goal/set"):
                     self.writes.append(method)
                 result = writer.call(method, **params)
+                if method == "thread/goal/set" and lose_activation:
+                    raise TimeoutError("simulated loss after successful activation")
                 if method == "thread/read":
                     result["thread"].update(
                         originator="Codex Desktop", modelProvider="openai"
@@ -160,9 +162,14 @@ def run(cold, network=False):
         app.r = Adapter()
         stack.enter_context(patch("service.conflict", return_value=False))
 
+        open_count = 0
+
         def open_target(uri):
-            nonlocal owner
+            nonlocal owner, open_count
             check(cold and uri == "codex://threads/" + tid, "unexpected launch")
+            open_count += 1
+            if lose_activation and open_count == 1:
+                raise OSError("simulated desktop unavailable")
             owner = connect()
             result = owner.call("thread/resume", threadId=tid, excludeTurns=True)
             check(
@@ -184,6 +191,23 @@ def run(cold, network=False):
         if cold:
             check(job()["state"] == "WAITING_CLIENT", job()["reason"])
             app.attempt(job(), q, now + 15)
+        if lose_activation:
+            check(open_count == 1 and not app.r.writes, "failed launch must back off")
+            app.attempt(job(), q, now + 32)
+            check(open_count == 2 and not app.r.writes, "expected second launch")
+            app.attempt(job(), q, now + 44)
+            check(
+                job()["activation"] == "intent" and app.r.writes == ["thread/goal/set"],
+                "activation and queue claims not separated",
+            )
+            db.close()
+            app.store = Ledger(root / "state.sqlite")
+            db = stack.enter_context(closing(app.store.db))
+            app.attempt(job(), q, now + 62)
+            print(
+                "PASS resumed after lost Goal activation receipt and ledger restart",
+                flush=True,
+            )
         check(job()["state"] == "RESUMING", job()["reason"])
         for _ in range(160):
             time.sleep(0.2)
@@ -244,3 +268,4 @@ if __name__ == "__main__":
     run(False)
     run(True)
     run(False, True)
+    run(True, lose_activation=True)

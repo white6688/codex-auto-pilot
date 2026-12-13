@@ -79,7 +79,18 @@ def activate(r, tid, before):
     result = r.call(
         "thread/goal/set", threadId=tid, status="active", origin="automatic"
     )
-    return matches_active(before, result.get("goal"))
+    after = result.get("goal")
+    return after if matches_active(before, after) else None
+
+
+def unchanged_active(j, g):
+    return (
+        g
+        and g.get("status") == "active"
+        and signature(g) == j["native"]
+        and g.get("tokensUsed") == j["prior_tokens"]
+        and g.get("timeUsedSeconds") == j["prior_seconds"]
+    )
 
 
 def confirmed(j, turns, g):

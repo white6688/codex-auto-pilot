@@ -1,4 +1,6 @@
 # Build from the project root with Python 3.13 on Windows.
+param([string]$OutputDirectory = 'dist')
+
 $ErrorActionPreference = 'Stop'
 $oldPath = $env:PYTHONPATH
 Push-Location -LiteralPath $PSScriptRoot
@@ -11,7 +13,7 @@ try {
     python -c "from ui import pilot_icon; pilot_icon().save('build/pilot.ico')"
     if ($LASTEXITCODE -ne 0) { throw 'Generating icon failed.' }
     python -m PyInstaller --noconfirm --clean --windowed --onefile --noupx --icon build/pilot.ico `
-        --hidden-import pystray._win32 --name CodexAutoPilot main.py
+        --distpath $OutputDirectory --hidden-import pystray._win32 --name CodexAutoPilot main.py
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
 
     # Keep distribution notices next to the executable, outside the frozen bundle.
@@ -21,7 +23,7 @@ from pathlib import Path
 import sys
 
 base = Path(sys.base_prefix)
-with Path("dist/THIRD_PARTY.txt").open("w", encoding="utf-8") as out:
+with (Path(sys.argv[1]) / "THIRD_PARTY.txt").open("w", encoding="utf-8") as out:
     for path in [base / "LICENSE.txt", base / "tcl/tk8.6/license.terms"]:
         if path.is_file():
             print(path.name, path.read_text(encoding="utf-8", errors="replace"), sep="\n", file=out)
@@ -34,11 +36,11 @@ with Path("dist/THIRD_PARTY.txt").open("w", encoding="utf-8") as out:
             raise RuntimeError(f"No license found for {name}")
         for notice in notices:
             print(notice.locate().read_text(encoding="utf-8", errors="replace"), file=out)
-'@ | python -
+'@ | python - $OutputDirectory
     if ($LASTEXITCODE -ne 0) { throw 'Generating third-party notices failed.' }
 
-    Copy-Item -LiteralPath 'install.ps1','start.ps1','stop.ps1','uninstall.ps1','docs\INSTALL.md' -Destination dist -Force
-    Push-Location -LiteralPath dist
+    Copy-Item -LiteralPath 'install.ps1','start.ps1','stop.ps1','uninstall.ps1','docs\INSTALL.md' -Destination $OutputDirectory -Force
+    Push-Location -LiteralPath $OutputDirectory
     try {
         $portable = @('CodexAutoPilot.exe', 'start.ps1', 'stop.ps1', 'INSTALL.md', 'THIRD_PARTY.txt')
         $setup = $portable + @('install.ps1', 'uninstall.ps1')

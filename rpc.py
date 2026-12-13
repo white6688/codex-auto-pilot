@@ -17,7 +17,8 @@ def binary():
 
 
 class RPC:
-    def __init__(self, proxy=False, exe=None, env=None, cwd=None):
+    def __init__(self, proxy=False, exe=None, env=None, cwd=None, on_quota=None):
+        self.on_quota = on_quota
         self.p = subprocess.Popen(
             [exe or binary(), "app-server"] + (["proxy"] if proxy else []),
             env=env,
@@ -34,7 +35,7 @@ class RPC:
         try:
             self.info = self.call(
                 "initialize",
-                clientInfo=dict(name="codex_auto_pilot", version="0.2.0"),
+                clientInfo=dict(name="codex_auto_pilot", version="0.3.0"),
                 capabilities=dict(experimentalApi=True),
             )
             self.send(dict(method="initialized"))
@@ -52,7 +53,16 @@ class RPC:
 
             with io.BufferedReader(self.p.stdout) as stream:
                 for line in stream:
-                    self.data.put(json.loads(line))
+                    packet = json.loads(line)
+                    if (
+                        self.on_quota
+                        and packet.get("method") == "account/rateLimits/updated"
+                        and "id" not in packet
+                    ):
+                        # A notification is only a wake-up hint. Never authorize from its payload.
+                        self.on_quota()
+                    else:
+                        self.data.put(packet)
         finally:
             self.data.put(None)
 

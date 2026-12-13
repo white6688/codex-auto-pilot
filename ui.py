@@ -168,11 +168,13 @@ class Dashboard:
 
     def build_overview(self):
         bar = ttk.Frame(self.overview)
-        bar.pack(fill="x", pady=(0, 12))
+        bar.pack(fill="x")
         self.status = ttk.Label(bar, style="Status.TLabel", wraplength=500)
         self.status.pack(side="left")
         self.version = ttk.Label(bar, style="Muted.TLabel")
         self.version.pack(side="right")
+        self.diagnostic = ttk.Label(self.overview, style="Muted.TLabel")
+        self.diagnostic.pack(fill="x", pady=(2, 8))
         metrics = ttk.Frame(self.overview)
         metrics.pack(fill="x")
         self.values = []
@@ -696,6 +698,7 @@ class Dashboard:
             for key, box in self.editors.items():
                 box.insert("1.0", settings[key])
         self.status.configure(text=snap["status"])
+        self.diagnostic.configure(text=snap.get("diagnostic") or "等待后台完成本轮检查")
         self.version.configure(text=snap["version"])
         for label, value in zip(self.values, snap["stats"]):
             label.configure(text=value)

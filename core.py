@@ -13,6 +13,7 @@ STATES = dict(
     WAITING_CLIENT="等待客户端",
     VERIFYING="核验中",
     RESUMING="已提交待核验",
+    QUEUED="已排队",
     RESUME_UNCERTAIN="提交结果未知",
     PAUSED="已暂停",
     COMPLETED="已完成",
@@ -31,7 +32,7 @@ TRANSIENT = {
     "responseTooManyFailedAttempts",
 }
 WAIT = ("VERIFYING", "WAITING_QUOTA", "WAITING_RETRY", "WAITING_CLIENT")
-SENT = ("RESUMING", "RESUME_UNCERTAIN")
+SENT = ("RESUMING", "RESUME_UNCERTAIN", "QUEUED")
 
 
 def digest(value):
@@ -53,17 +54,43 @@ def classify(info):
         return name
 
 
-def quota(q, pool, now):
+def quota_pools(q):
     pools = q.get("rateLimitsByLimitId") or {}
     if not pools and q.get("rateLimits"):
         pools = {q["rateLimits"].get("limitId"): q["rateLimits"]}
-    if not pool and len(pools) == 1:
-        pool = next(iter(pools))
-    if pool not in pools or not pool:
+    return pools
+
+
+def observe_windows(q, pool, previous=None):
+    """Keep the first sample of every relevant window, never account or chat data."""
+    seen = json.loads(previous) if previous else {}
+    for name, p in quota_pools(q).items():
+        if not name or (pool and name not in (pool, "codex")):
+            continue
+        windows = seen.setdefault(name, {})
+        for key in ("primary", "secondary"):
+            w = p.get(key)
+            if w and key not in windows:
+                windows[key] = [
+                    w.get(k) for k in ("windowDurationMins", "usedPercent", "resetsAt")
+                ]
+    return json.dumps(seen, sort_keys=True)
+
+
+def quota(q, pool, now, observed=None):
+    pools = quota_pools(q)
+    if not pools or not all(pools) or (pool and pool not in pools):
         return False, now + 300, "无法确定阻塞额度池"
+    # Without a per-turn pool ID, require every possible pool to be open.
+    # A missing pool/window is not evidence that a previous limit cleared.
+    seen = json.loads(observed) if observed else {}
+    for name, previous in seen.items():
+        if name not in pools or any(not pools[name].get(k) for k in previous):
+            return False, now + 60, "等待先前的额度池和窗口重新出现"
+    names = {pool, "codex"} & pools.keys() if pool else pools.keys()
     windows = []
     blocked = False
-    for name in {pool, "codex"} & pools.keys():
+    for name in sorted(names):
         p = pools[name]
         if (
             p.get("spendControlReached")
@@ -95,14 +122,23 @@ def quota(q, pool, now):
         resets = [
             w["resetsAt"]
             for n, p in pools.items()
-            if n in (pool, "codex")
+            if n in names
             for w in (p.get("primary"), p.get("secondary"))
             if w
             and w.get("usedPercent", 0) >= 100
             and isinstance(w.get("resetsAt"), int)
             and w["resetsAt"] > now
         ]
-        return False, min(now + 300, max(resets, default=now + 300) + 2), "等待额度复查"
+        reason = (
+            "等待额度复查"
+            if blocked
+            else (
+                "官方尚未允许使用"
+                if q.get("ordinaryUsageAllowed") is False
+                else "等待官方账户使用许可数据"
+            )
+        )
+        return False, min(now + 300, max(resets, default=now + 300) + 2), reason
     return True, now, " · ".join(windows)
 
 
@@ -171,7 +207,17 @@ class Ledger:
   """)
         with self.db:
             existing = {c[1] for c in self.db.execute("PRAGMA table_info(jobs)")}
-            for name, kind in [("native", "TEXT"), ("prior_tokens", "INTEGER")]:
+            for name, kind in [
+                ("native", "TEXT"),
+                ("prior_tokens", "INTEGER"),
+                ("prior_seconds", "INTEGER"),
+                ("activation", "TEXT"),
+                ("queue_id", "TEXT"),
+                ("sent_at", "REAL"),
+                ("input_hash", "TEXT"),
+                ("observed", "TEXT"),
+                ("opens", "INTEGER NOT NULL DEFAULT 0"),
+            ]:
                 if name not in existing:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
             self.db.execute(
@@ -186,6 +232,19 @@ class Ledger:
 
     def log(self, now, tid, state, reason):
         self.db.execute("INSERT INTO audit VALUES(?,?,?,?)", (now, tid, state, reason))
+
+    def job(self, turn):
+        return self.db.execute("SELECT * FROM jobs WHERE turn=?", (turn,)).fetchone()
+
+    def defer(self, j, now, delay, reason):
+        # Don't reset the time spent awaiting a receipt on every poll.
+        with self.db:
+            updated = self.db.execute(
+                "UPDATE jobs SET due=?,reason=? WHERE turn=? AND state=? AND changed=?",
+                (now + delay, reason, j["turn"], j["state"], j["changed"]),
+            ).rowcount
+            if updated and j["reason"] != reason:
+                self.log(now, j["tid"], j["state"], reason)
 
     def change(self, j, state, reason, now, delay=0, **fields):
         fields.update(state=state, reason=reason, changed=now, due=now + delay)
@@ -205,7 +264,7 @@ class Ledger:
             uuid.uuid5(uuid.NAMESPACE_URL, "codex-auto-pilot/" + tid + "/" + turn)
         )
         count = self.db.execute(
-            "SELECT count(*) FROM jobs WHERE tid=? AND created>? AND kind!='usageLimitExceeded' AND state IN ('RUNNING','COMPLETED','RESUMING','RESUME_UNCERTAIN')",
+            "SELECT count(*) FROM jobs WHERE tid=? AND created>? AND kind!='usageLimitExceeded' AND state IN ('RUNNING','COMPLETED','RESUMING','RESUME_UNCERTAIN','QUEUED')",
             (tid, now - 1800),
         ).fetchone()[0]
         state = "VERIFYING"
@@ -327,14 +386,23 @@ class Ledger:
             )
 
 
-def latest(r, tid, limit=1, full=False):
-    return r.call(
-        "thread/turns/list",
-        threadId=tid,
-        limit=limit,
-        sortDirection="desc",
-        itemsView="full" if full else "notLoaded",
-    )["data"]
+def latest(r, tid, limit=1, full=False, until=None):
+    turns = []
+    cursor = None
+    for _ in range(10 if until else 1):
+        page = r.call(
+            "thread/turns/list",
+            threadId=tid,
+            limit=limit,
+            sortDirection="desc",
+            itemsView="full" if full else "notLoaded",
+            cursor=cursor,
+        )
+        turns.extend(page["data"])
+        cursor = page.get("nextCursor")
+        if not cursor or any(t["id"] == until for t in page["data"]):
+            break
+    return turns
 
 
 def failed(turn, j):

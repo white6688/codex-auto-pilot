@@ -80,6 +80,6 @@ class GuardMatrix(unittest.TestCase):
                     and has_writer
                 )
                 self.assertEqual(len(s.r.activations), int(permitted))
-                self.assertEqual(
-                    len(s.r.writes), int(permitted and not fail_while_activating)
-                )
+                # The hook drops the reply AFTER applying the change. A later
+                # read may confirm it, but a second activation must never occur.
+                self.assertEqual(len(s.r.writes), int(permitted))

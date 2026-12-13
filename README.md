@@ -2,7 +2,7 @@
 
 Windows 11 上的第三方 Codex 桌面助手。普通会话或原生 Goal 因额度耗尽而中断时，工具会等待额度恢复，再尝试让原会话继续运行。本项目与 OpenAI 无隶属关系。
 
-**[下载 Windows 预览版 v0.2.0-preview.2](https://github.com/white6688/codex-auto-pilot/releases/tag/v0.2.0-preview.2)** · [部署说明](docs/INSTALL.md) · [已知限制](docs/KNOWN_ISSUES.md)
+**[下载已发布的 Windows 预览版](https://github.com/white6688/codex-auto-pilot/releases)** · [部署说明](docs/INSTALL.md) · [已知限制](docs/KNOWN_ISSUES.md)
 
 > 默认开启自动恢复。恢复后的任务会继续消耗套餐额度，并可能切换桌面当前会话。首次使用建议先在设置中限定项目范围。
 >
@@ -11,6 +11,13 @@ Windows 11 上的第三方 Codex 桌面助手。普通会话或原生 Goal 因�
 ![浅色运行总览（模拟数据）](docs/overview-light.png)
 
 [查看深色预览](docs/overview-dark.png) · 蓝底白勾表示开启，空框表示关闭。在「设置」中选择「深色模式」并保存即可切换主题。
+
+## 0.3.0-preview.1 恢复改进
+
+- 首次打开原会话失败后分次重试，单次中断最多打开四次。之后继续检查，手动打开原会话也可恢复。
+- 在原生 Goal 激活和消息排队前分别记录进度。丢失激活回执后，读回同一目标和未变的用量，确认仍需唤醒才继续。消息可能已发送时只核验。
+- 会话暂时不可用时保留任务。结合消息 ID、队列 ID 和分页历史区分已排队、已执行和结果未知。
+- 总览显示服务、账号和使用许可。会话管理中可查看恢复阶段与检查时间。
 
 ## 快速使用
 

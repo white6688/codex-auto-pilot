@@ -29,6 +29,18 @@ class Fake:
         self.q = limits()
 
     def call(self, m, **params):
+        if m == "thread/list":
+            return dict(
+                data=[
+                    dict(
+                        id=self.case.tid,
+                        cwd=str(self.case.root),
+                        originator="Codex Desktop",
+                        source="vscode",
+                        modelProvider="openai",
+                    )
+                ]
+            )
         if m == "account/rateLimits/read":
             return self.q
         assert params["threadId"] == self.case.tid
@@ -64,7 +76,7 @@ class Fake:
             )
         assert m == "thread/queue/add"
         self.writes.append(params)
-        return dict(queuedSubmission=params)
+        return dict(queuedSubmission=dict(params, id="queue-1"))
 
 
 class Tests(unittest.TestCase):
@@ -212,15 +224,19 @@ class Tests(unittest.TestCase):
             raise TimeoutError
 
         self.s.r.hook = timeout
-        self.assertEqual(self.attempt(), "RESUME_UNCERTAIN")
+        self.assertEqual(self.attempt(), "WAITING_CLIENT")
+        self.assertEqual(self.job()["activation"], "intent")
+        self.assertFalse(self.s.r.writes)
+        self.assertEqual(self.attempt(), "RESUMING")
         self.attempt()
         self.assertEqual(len(self.s.r.activations), 1)
-        self.assertFalse(self.s.r.writes)
+        self.assertEqual(len(self.s.r.writes), 1)
 
     def test_goal_manual_pause_during_activation(self):
         self.goal_fixture()
         self.s.r.hook = lambda: self.s.r.goal.update(status="paused")
-        self.assertEqual(self.attempt(), "RESUME_UNCERTAIN")
+        self.assertEqual(self.attempt(), "WAITING_CLIENT")
+        self.assertEqual(self.attempt(), "BLOCKED")
         self.assertFalse(self.s.r.writes)
 
     def test_goal_config_off(self):
@@ -250,7 +266,7 @@ class Tests(unittest.TestCase):
     def test_goal_manual_queue_during_activation(self):
         self.goal_fixture()
         self.s.r.hook = lambda: self.s.r.queued.append(1)
-        self.assertEqual(self.attempt(), "RESUME_UNCERTAIN")
+        self.assertEqual(self.attempt(), "CANCELLED")
         self.assertFalse(self.s.r.writes)
 
     def test_account(self):
@@ -261,7 +277,7 @@ class Tests(unittest.TestCase):
         self.attempt()
         self.assertFalse(self.s.r.writes)
 
-    def test_open_once(self):
+    def test_no_repeated_open_during_cooldown(self):
         self.owner.unlink()
         with patch("os.startfile") as launch:
             self.assertEqual(self.attempt(), "WAITING_CLIENT")
