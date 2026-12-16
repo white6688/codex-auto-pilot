@@ -35,7 +35,7 @@ class RPC:
         try:
             self.info = self.call(
                 "initialize",
-                clientInfo=dict(name="codex_auto_pilot", version="0.3.0"),
+                clientInfo=dict(name="codex_auto_pilot", version="0.4.0"),
                 capabilities=dict(experimentalApi=True),
             )
             self.send(dict(method="initialized"))

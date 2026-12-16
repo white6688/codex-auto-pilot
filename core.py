@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 STATES = dict(
+    CONNECTED="已连接",
     WAITING_QUOTA="等待额度",
     WAITING_RETRY="等待重试",
     WAITING_CLIENT="等待客户端",
@@ -37,6 +38,18 @@ SENT = ("RESUMING", "RESUME_UNCERTAIN", "QUEUED")
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def complete_end(stream, end):
+    """Find the last complete line without reading a whole historical rollout."""
+    while end:
+        start = max(0, end - 8192)
+        stream.seek(start)
+        index = stream.read(end - start).rfind(b"\n")
+        if index >= 0:
+            return start + index + 1
+        end = start
+    return 0
 
 
 def classify(info):
@@ -197,6 +210,7 @@ def goal_key(g):
 
 class Ledger:
     def __init__(self, path):
+        self.path = Path(path)
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -204,6 +218,7 @@ class Ledger:
   CREATE TABLE IF NOT EXISTS cursors(path TEXT PRIMARY KEY, offset INTEGER, stamp TEXT, pool TEXT);
   CREATE TABLE IF NOT EXISTS audit(at REAL,tid TEXT,state TEXT,reason TEXT);
   CREATE TABLE IF NOT EXISTS samples(at REAL, summary TEXT);
+  CREATE TABLE IF NOT EXISTS heartbeat(id INTEGER PRIMARY KEY CHECK(id=1), checked REAL);
   """)
         with self.db:
             existing = {c[1] for c in self.db.execute("PRAGMA table_info(jobs)")}
@@ -264,7 +279,9 @@ class Ledger:
             uuid.uuid5(uuid.NAMESPACE_URL, "codex-auto-pilot/" + tid + "/" + turn)
         )
         count = self.db.execute(
-            "SELECT count(*) FROM jobs WHERE tid=? AND created>? AND kind!='usageLimitExceeded' AND state IN ('RUNNING','COMPLETED','RESUMING','RESUME_UNCERTAIN','QUEUED')",
+            """SELECT count(*) FROM jobs WHERE tid=? AND kind!='usageLimitExceeded'
+               AND COALESCE(sent_at,created)>?
+               AND (sent_at IS NOT NULL OR state IN ('RUNNING','COMPLETED','RESUMING','RESUME_UNCERTAIN','QUEUED'))""",
             (tid, now - 1800),
         ).fetchone()[0]
         state = "VERIFYING"
@@ -279,7 +296,7 @@ class Ledger:
         else:
             # Do not burn model requests when a provider keeps rejecting a nominally open pool.
             previous = self.db.execute(
-                "SELECT count(*) FROM audit WHERE tid=? AND state='RESUMING' AND at>? AND reason LIKE '已记录%'",
+                "SELECT count(*) FROM jobs WHERE tid=? AND sent_at>?",
                 (tid, now - 900),
             ).fetchone()[0]
             if previous >= 2:
@@ -338,18 +355,20 @@ class Ledger:
                 )
                 return
             if initial and not row:
-                offset = st.st_size
+                offset = complete_end(f, st.st_size)
             f.seek(offset)
             while True:
                 line = f.readline()
                 if not line.endswith(b"\n"):
                     break
                 offset = f.tell()
-                if b"event_msg" not in line[:160]:
+                if b"event_msg" not in line:
                     continue
                 try:
                     event = json.loads(line)
                 except ValueError:
+                    continue
+                if not isinstance(event, dict):
                     continue
                 x = event.get("payload")
                 if event.get("type") != "event_msg" or not isinstance(x, dict):
@@ -360,20 +379,31 @@ class Ledger:
                     x.get("rate_limits"), dict
                 ):
                     limits = x["rate_limits"]
-                    if any(
-                        (limits.get(w) or {}).get("used_percent", 0) >= 100
-                        for w in ("primary", "secondary")
-                    ):
-                        pool = limits.get("limit_id")
+                    for key_name in ("primary", "secondary"):
+                        window = limits.get(key_name)
+                        used = (
+                            window.get("used_percent")
+                            if isinstance(window, dict)
+                            else None
+                        )
+                        if type(used) in (int, float) and used >= 100:
+                            candidate = limits.get("limit_id")
+                            pool = candidate if isinstance(candidate, str) else None
                 if x.get("type") != "task_complete" or not isinstance(
                     x.get("error"), dict
                 ):
                     continue
                 kind = classify(x["error"].get("codex_error_info"))
                 if kind:
+                    if not isinstance(x.get("turn_id"), str):
+                        continue
+                    try:
+                        turn = str(uuid.UUID(x["turn_id"]))
+                    except ValueError:
+                        continue
                     self.add(
                         tid,
-                        str(uuid.UUID(x["turn_id"])),
+                        turn,
                         digest(m["creator_account_id"]),
                         m["cwd"],
                         kind,

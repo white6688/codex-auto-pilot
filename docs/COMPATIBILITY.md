@@ -1,5 +1,7 @@
 # 兼容性与诊断
 
+0.4 预览版在 Windows 11 的 OpenAI.Codex 26.1212.4238.0、内置 codex-cli 0.178.0-alpha.5 上复查了真实账户额度读取和隔离环境的队列、Goal 协议。桌面端更新后仍应检查兼容性。
+
 本机 Windows 11，OpenAI.Codex 26.1209.2770.0，内置 codex-cli 0.177.1，外部 0.164.0。0.3 另使用 OpenAI.Codex 26.1209.4107.0 内置的 codex-cli 0.177.3 做了隔离协议验证。程序通过 Get-AppxPackage OpenAI.Codex 查找安装路径，使用 app/resources/codex.exe app-server 标准输入输出，实验握手。无需打开调试端口。未验证第三方客户端、远程会话、CLI 独立会话及便携 Codex。
 
 | 依赖 | 验证和降级 |

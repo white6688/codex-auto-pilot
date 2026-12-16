@@ -3,10 +3,28 @@
 import queue
 import threading
 import tkinter as tk
+from itertools import groupby
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageTk
+
+from artwork import banner, gauge, metric_icon
+
+VERSION = "0.4.0-preview.1"
+
+
+def compact_activity(rows):
+    grouped = []
+    for _, events in groupby(rows, key=lambda event: event[1:]):
+        stamp, tid, state, reason = next(events)
+        extra = sum(1 for _ in events)
+        if extra:
+            reason = f"连续 {extra + 1} 次  ·  {reason}"
+        grouped.append((stamp, tid, state, reason))
+        if len(grouped) == 8:
+            break
+    return grouped
 
 
 def pilot_icon():
@@ -83,53 +101,92 @@ class Dashboard:
                 width=size + 7,
                 sticky="w",
             )
-        root.title("Codex Auto Pilot")
+        root.title("Codex Auto Pilot  ·  " + VERSION)
         root.minsize(760, 540)
         root.geometry(
-            f"{min(1060, root.winfo_screenwidth() - 50)}x{min(740, root.winfo_screenheight() - 90)}"
+            f"{min(1100, root.winfo_screenwidth() - 50)}x{min(780, root.winfo_screenheight() - 90)}"
         )
         root.protocol("WM_DELETE_WINDOW", self.hide)
 
-        header = ttk.Frame(root, padding=(24, 14), style="Panel.TFrame")
+        header = ttk.Frame(root, padding=(22, 15), style="Panel.TFrame")
         header.pack(fill="x")
         ttk.Label(header, image=self.logo, style="Panel.TLabel").pack(
-            side="left", padx=(0, 11)
+            side="left", padx=(0, 10)
         )
-        ttk.Label(header, text="Codex Auto Pilot", style="Title.TLabel").pack(
-            side="left"
-        )
-        ttk.Button(header, text="退出", command=self.exit, width=6).pack(
-            side="right", padx=(10, 0)
-        )
+        self.brand = ttk.Label(header, text="Codex Auto Pilot", style="Title.TLabel")
+        self.brand.pack(side="left", padx=(0, 18))
+        self.nav = []
+        for index, title in enumerate(("运行总览", "会话管理", "运行日志", "设置")):
+            button = ttk.Button(
+                header,
+                text=title,
+                style="Nav.TButton",
+                width=7,
+                command=lambda i=index: self.tabs.select(i),
+            )
+            button.pack(side="left", padx=2)
+            self.nav.append(button)
+        ttk.Button(
+            header, text="退出", command=self.exit, width=4, style="Nav.TButton"
+        ).pack(side="right", padx=(7, 0))
         ttk.Button(
             header,
             text="立即检查",
             command=self.check,
-            width=9,
+            width=8,
             style="Primary.TButton",
         ).pack(side="right")
         ttk.Checkbutton(
             header,
-            text="全局自动恢复",
+            text="自动恢复",
             variable=self.enabled,
             command=self.toggle,
             style="Header.TCheckbutton",
-        ).pack(side="right", padx=10)
+        ).pack(side="right", padx=12)
+        foot = ttk.Frame(root, padding=(23, 9))
+        foot.pack(side="bottom", fill="x")
+        self.version = ttk.Label(foot, style="Muted.TLabel")
+        self.version.pack(side="right")
         self.footer = ttk.Label(
-            root,
-            padding=(24, 10),
-            style="Muted.TLabel",
-            text="关闭窗口后可在系统托盘中打开管理面板。",
+            foot, style="Muted.TLabel", text="关闭窗口后仍可从系统托盘打开。"
         )
-        self.footer.pack(side="bottom", fill="x")
+        self.footer.pack(side="left")
         self.tabs = ttk.Notebook(root)
-        self.tabs.pack(fill="both", expand=True, padx=24, pady=(12, 0))
+        self.tabs.pack(fill="both", expand=True, padx=22)
+        self.style.layout("TNotebook.Tab", [])
+        self.tabs.bind("<<NotebookTabChanged>>", self.select_page)
+        root.bind("<Configure>", self.resize, add="+")
+        self.compact = None
         self.overview = self.page("运行总览")
         self.build_overview()
         self.build_sessions()
         self.build_logs()
         self.build_settings()
         self.update(initial=True)
+
+    def select_page(self, event=None):
+        selected = self.tabs.index("current")
+        for i, button in enumerate(self.nav):
+            button.configure(
+                style="Active.Nav.TButton" if i == selected else "Nav.TButton"
+            )
+
+    def resize(self, event):
+        if event.widget != self.root or event.width < 100:
+            return
+        compact = event.height < 675
+        if event.width < 970:
+            self.brand.pack_forget()
+        elif not self.brand.winfo_manager():
+            self.brand.pack(side="left", padx=(0, 18), before=self.nav[0])
+        if self.compact != compact:
+            self.compact = compact
+            self.hero.configure(height=78 if compact else 116)
+            self.metrics.pack_configure(pady=8 if compact else 14)
+            for card in self.cards:
+                card.configure(padding=(9, 4) if compact else (13, 12))
+            self.page_quota(0)
+            self.recent_panel.pack_configure(pady=(8 if compact else 14, 0))
 
     def page(self, title):
         frame = ttk.Frame(self.tabs, padding=(0, 16, 0, 0))
@@ -167,66 +224,127 @@ class Dashboard:
         return box
 
     def build_overview(self):
-        bar = ttk.Frame(self.overview)
-        bar.pack(fill="x")
-        self.status = ttk.Label(bar, style="Status.TLabel", wraplength=500)
-        self.status.pack(side="left")
-        self.version = ttk.Label(bar, style="Muted.TLabel")
-        self.version.pack(side="right")
-        self.diagnostic = ttk.Label(self.overview, style="Muted.TLabel")
-        self.diagnostic.pack(fill="x", pady=(2, 8))
-        metrics = ttk.Frame(self.overview)
-        metrics.pack(fill="x")
-        self.values = []
+        self.hero = tk.Canvas(self.overview, height=116, highlightthickness=0, bd=0)
+        self.hero.pack(fill="x")
+        self.hero.bind("<Configure>", self.draw_banner)
+        self.banner_key = None
+        self.status = self.diagnostic = ""
+        self.metrics = ttk.Frame(self.overview)
+        self.metrics.pack(fill="x", pady=14)
+        self.cards, self.values, self.symbols = [], [], []
         for i, name in enumerate(
-            ("监控会话", "中断事件", "已验证续跑", "等待中", "待核验")
+            ("桌面会话", "历史中断", "已验证续跑", "等待恢复", "待核验")
         ):
-            metrics.columnconfigure(i, weight=1, uniform="metric")
-            card = ttk.Frame(metrics, style="Panel.TFrame", padding=(16, 8))
+            self.metrics.columnconfigure(i, weight=1, uniform="metric")
+            card = ttk.Frame(self.metrics, style="Card.TFrame", padding=(13, 12))
             card.grid(row=0, column=i, sticky="ew", padx=(10 if i else 0, 0))
+            self.cards.append(card)
+            symbol = ttk.Label(card, style="Panel.TLabel")
+            symbol.pack(side="left", padx=(0, 10))
+            self.symbols.append(symbol)
             ttk.Label(card, text=name, style="Caption.TLabel").pack(anchor="w")
             value = ttk.Label(
                 card,
-                style="Verified.Number.TLabel" if i == 2 else "Number.TLabel",
                 text="—",
+                style="Verified.Number.TLabel" if i == 2 else "Number.TLabel",
             )
             value.pack(anchor="w")
             self.values.append(value)
-        panel = ttk.Frame(self.overview, style="Panel.TFrame", padding=(18, 11))
-        panel.pack(fill="x", pady=12)
-        head = ttk.Frame(panel, style="Panel.TFrame")
-        head.pack(fill="x")
-        ttk.Label(head, text="账户额度", style="Section.TLabel").pack(side="left")
-        self.plan = ttk.Label(head, style="Badge.TLabel", padding=(8, 2))
+
+        head = ttk.Frame(self.overview)
+        head.pack(fill="x", pady=(0, 7))
+        ttk.Label(head, text="账户额度", style="Page.TLabel").pack(side="left")
+        self.plan = ttk.Label(head, style="Badge.TLabel", padding=(9, 2))
         self.plan.pack(side="left", padx=10)
-        self.pager = ttk.Frame(head, style="Panel.TFrame")
-        for text, delta in (("上一页", -1), ("下一页", 1)):
+        self.pager = ttk.Frame(head)
+        for title, delta in (("上一页", -1), ("下一页", 1)):
             ttk.Button(
                 self.pager,
-                text=text,
-                style="Link.TButton",
-                command=lambda d=delta: self.page_quota(d),
+                text=title,
+                width=6,
+                style="Page.TButton",
+                command=lambda step=delta: self.page_quota(step),
             ).pack(side="left")
         self.windows = ()
         self.offset = 0
-        self.bars = ttk.Frame(panel, style="Panel.TFrame")
+        self.bars = ttk.Frame(self.overview)
         self.bars.pack(fill="x")
-        self.bars.columnconfigure(1, weight=1)
-        recent = ttk.Frame(
-            self.overview, style="Panel.TFrame", padding=(18, 10, 18, 12)
+        self.recent_panel = ttk.Frame(
+            self.overview, style="Card.TFrame", padding=(17, 9)
         )
-        recent.pack(fill="both", expand=True)
-        head = ttk.Frame(recent, style="Panel.TFrame")
+        self.recent_panel.pack(fill="both", expand=True, pady=(14, 0))
+        head = ttk.Frame(self.recent_panel, style="Panel.TFrame")
         head.pack(fill="x")
-        ttk.Label(head, text="最近记录", style="Section.TLabel").pack(side="left")
+        ttk.Label(head, text="最近动态", style="Section.TLabel").pack(side="left")
         ttk.Button(
             head,
-            text="查看全部日志  ›",
+            text="全部日志  ›",
             style="Link.TButton",
             command=lambda: self.tabs.select(2),
         ).pack(side="right")
-        self.recent = self.text_box(recent, 2, True)
-        self.recent.configure(padx=0, pady=0, spacing3=8)
+        ttk.Button(
+            head, text="清空日志", style="Link.TButton", command=self.clear_logs
+        ).pack(side="right", padx=4)
+        self.recent = self.text_box(self.recent_panel, 1, True)
+        self.recent.configure(
+            padx=0, pady=3, spacing3=10, wrap="none", tabs=(146, 284, 400)
+        )
+        self.recent.bind("<Configure>", self.fit_activity)
+
+    def fit_activity(self, event):
+        self.recent.configure(
+            tabs=(125, 234, 342) if event.width < 870 else (148, 292, 425)
+        )
+
+    def draw_banner(self, event=None):
+        c = self.hero
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 100 or h < 30 or not hasattr(self, "dark"):
+            return
+        key = (w, h, self.dark)
+        if self.banner_key != key:
+            self.banner_key = key
+            self.illustration = ImageTk.PhotoImage(banner(w, h, self.dark))
+            c.delete("all")
+            c.create_image(0, 0, image=self.illustration, anchor="nw")
+        c.delete("copy")
+        status, _, stamp = self.status.partition(" · ")
+        compact = h < 100
+        x = 20 if compact else 26
+        y = round(h * 0.35)
+        live = status.strip() == "监控中"
+        color = "#6bf5dc" if live else "#ffdc91"
+        c.create_oval(x, y - 5, x + 10, y + 5, fill=color, outline="", tags="copy")
+        title = "正在监控" if live else status.strip()
+        size = 13 if compact or len(title) > 15 else 18
+        item = c.create_text(
+            x + 21,
+            y,
+            text=title,
+            anchor="w",
+            fill="white",
+            font=("Microsoft YaHei UI", size, "bold"),
+            tags="copy",
+        )
+        if stamp.strip():
+            c.create_text(
+                c.bbox(item)[2] + 16,
+                y + 2,
+                text="上次检查  " + stamp.strip(),
+                font=("Microsoft YaHei UI", 10),
+                fill="#dbeaff",
+                anchor="w",
+                tags="copy",
+            )
+        c.create_text(
+            x,
+            round(h * 0.71),
+            text=self.diagnostic or "正在检查服务连接和账户额度…",
+            fill="#e5efff",
+            font=("Microsoft YaHei UI", 10),
+            anchor="w",
+            tags="copy",
+        )
 
     def page_quota(self, delta):
         count = (len(self.windows) + 1) // 2
@@ -237,24 +355,81 @@ class Dashboard:
             self.pager.pack(side="right")
         else:
             self.pager.pack_forget()
+        if not self.windows:
+            box = ttk.Frame(self.bars, style="Card.TFrame", padding=(20, 18))
+            box.pack(fill="x")
+            ttk.Label(
+                box,
+                text="暂时没有额度数据。程序会自动重查，也可以点击「立即检查」。",
+                style="Caption.TLabel",
+            ).pack(anchor="w")
+            return
         for i, (name, mins, used, reset) in enumerate(
             self.windows[2 * self.offset : 2 * self.offset + 2]
         ):
-            ttk.Label(
-                self.bars, text=f"{name}  ·  {window_label(mins)}", style="Panel.TLabel"
-            ).grid(row=i, column=0, sticky="w", pady=(12, 3))
-            valid = type(used) in (int, float) and 0 <= used <= 100
-            ttk.Progressbar(
-                self.bars, value=used if valid else 0, maximum=100, length=60
-            ).grid(row=i, column=1, sticky="ew", padx=18, pady=(12, 3))
-            ttk.Label(
-                self.bars,
-                text=f"已用 {used:g}%    剩余 {100 - used:g}%" if valid else "额度未知",
-                style="Usage.TLabel",
-            ).grid(row=i, column=2, sticky="e", pady=(12, 3))
-            ttk.Label(self.bars, text=f"重置  {reset}", style="Caption.TLabel").grid(
-                row=i, column=3, padx=(22, 0), pady=(12, 3)
+            card = ttk.Frame(
+                self.bars, style="Card.TFrame", padding=(14, 7 if self.compact else 14)
             )
+            card.pack(side="left", fill="both", expand=True, padx=(10 if i else 0, 0))
+            valid = type(used) in (int, float) and 0 <= used <= 100
+            size = 66 if self.compact else 88
+            ring = tk.Canvas(
+                card, width=size, height=size, bg=self.panel, highlightthickness=0, bd=0
+            )
+            ring.pack(side="left", padx=(0, 15))
+            ring.image = ImageTk.PhotoImage(
+                gauge(size, used if valid else None, self.dark)
+            )
+            ring.create_image(0, 0, anchor="nw", image=ring.image)
+            ring.create_text(
+                size / 2,
+                size / 2,
+                text=f"{used:g}%" if valid else "—",
+                fill=self.ink,
+                font=("Segoe UI", 11 if self.compact else 15, "bold"),
+            )
+            box = ttk.Frame(card, style="Panel.TFrame", width=1)
+            box.pack(side="left", fill="both", expand=True)
+            label = window_label(mins)
+            if label != "当前周期":
+                label += "额度"
+            ttk.Label(
+                box, text=f"{label}   ·   {name}", width=1, style="Section.TLabel"
+            ).pack(fill="x", expand=True)
+            ttk.Label(
+                box,
+                text=f"已用 {used:g}%    剩余 {100 - used:g}%" if valid else "用量未知",
+                style="Usage.TLabel",
+                width=1,
+            ).pack(fill="x", expand=True)
+            ttk.Label(
+                box,
+                text=f"重置时间    {reset}" if reset != "—" else "重置时间待确认",
+                style="Caption.TLabel",
+                width=1,
+            ).pack(fill="x", expand=True)
+
+    def show_activity(self, rows):
+        box = self.recent
+        box.configure(state="normal")
+        box.delete("1.0", "end")
+        for i, (stamp, tid, state, reason) in enumerate(compact_activity(rows)):
+            if i:
+                box.insert("end", "\n")
+            box.insert("end", stamp + "\t" + (tid or "系统") + "\t", "muted")
+            box.insert(
+                "end",
+                state + "\t",
+                "warning"
+                if state in ("等待客户端", "需处理", "提交结果未知")
+                else "highlight",
+            )
+            box.insert("end", reason)
+        if not rows:
+            box.insert(
+                "end", "暂无日志。会话中断、自动恢复和连接异常都会记录在这里。", "muted"
+            )
+        box.configure(state="disabled")
 
     @staticmethod
     def show_text(box, content):
@@ -290,9 +465,23 @@ class Dashboard:
             )
         )
         primary = "#2866dd" if dark else "#2563eb"
+        font = "Microsoft YaHei UI"
+        self.dark, self.panel, self.ink = dark, panel, fg
+        self.hero.configure(bg=bg)
+        for i, label in enumerate(self.symbols):
+            label.image = ImageTk.PhotoImage(metric_icon(i, dark))
+            label.configure(image=label.image)
+        self.recent.tag_configure("muted", foreground=muted)
+        self.recent.tag_configure(
+            "highlight", foreground=accent, font=("Microsoft YaHei UI", 10, "bold")
+        )
+        self.recent.tag_configure(
+            "warning",
+            foreground="#f6b967" if dark else "#99500d",
+            font=(font, 10, "bold"),
+        )
         self.root.configure(background=bg)
         s = self.style
-        font = "Microsoft YaHei UI"
         s.configure(
             ".",
             background=bg,
@@ -308,15 +497,31 @@ class Dashboard:
             selectforeground=fg,
         )
         s.configure("Panel.TFrame", background=panel)
+        name = "NightCard" if dark else "DayCard"
+        if name not in s.element_names():
+            tile = Image.new("RGB", (108, 108), bg)
+            ImageDraw.Draw(tile).rounded_rectangle(
+                (0, 0, 107, 107), 34, fill=panel, outline=line, width=2
+            )
+            texture = ImageTk.PhotoImage(
+                tile.resize((36, 36), Image.Resampling.LANCZOS)
+            )
+            setattr(self, name, texture)
+            s.element_create(name, "image", texture, border=14, sticky="nsew")
+        s.layout("Card.TFrame", [(name, {"sticky": "nsew"})])
+        s.configure("Card.TFrame", background=panel)
         s.configure("Panel.TLabel", background=panel)
-        s.configure("Title.TLabel", font=("Segoe UI", 16, "bold"), background=panel)
+        s.configure("Title.TLabel", font=("Segoe UI", 14, "bold"), background=panel)
+        s.configure("Page.TLabel", font=(font, 12, "bold"))
         s.configure("Section.TLabel", font=(font, 11, "bold"), background=panel)
         s.configure("Status.TLabel", font=(font, 11, "bold"), foreground=accent)
         s.configure("Muted.TLabel", foreground=muted, font=(font, 9))
-        s.configure("Caption.TLabel", foreground=muted, background=panel)
+        s.configure(
+            "Caption.TLabel", foreground=muted, background=panel, font=(font, 9)
+        )
         s.configure(
             "Number.TLabel",
-            font=("Segoe UI", 21, "bold"),
+            font=("Segoe UI", 18, "bold"),
             foreground=fg,
             background=panel,
         )
@@ -357,6 +562,9 @@ class Dashboard:
             ("TButton", panel, fg, line, selected),
             ("Primary.TButton", primary, "white", primary, "#194fca"),
             ("Link.TButton", panel, accent, panel, selected),
+            ("Nav.TButton", panel, muted, panel, selected),
+            ("Active.Nav.TButton", selected, accent, selected, selected),
+            ("Page.TButton", bg, accent, bg, selected),
         ):
             s.configure(
                 style,
@@ -365,7 +573,7 @@ class Dashboard:
                 bordercolor=edge,
                 lightcolor=fill,
                 darkcolor=fill,
-                padding=(6, 3) if style == "Link.TButton" else (10, 6),
+                padding=(6, 3) if style in ("Link.TButton", "Page.TButton") else (7, 6),
                 relief="flat",
             )
             s.map(
@@ -456,6 +664,8 @@ class Dashboard:
                 selectbackground=selected,
                 selectforeground=fg,
             )
+        self.draw_banner()
+        self.page_quota(0)
 
     def build_sessions(self):
         tab = self.page("会话管理")
@@ -562,7 +772,7 @@ class Dashboard:
         tab = self.page("运行日志")
         row = ttk.Frame(tab)
         row.pack(fill="x", pady=(0, 8))
-        ttk.Label(row, text="筛选日志（多个关键词用空格分隔）").pack(
+        ttk.Label(row, text="搜索日志（用空格分隔关键词）").pack(
             side="left", padx=(0, 8)
         )
         ttk.Entry(row, textvariable=self.filter_log).pack(
@@ -571,7 +781,15 @@ class Dashboard:
         ttk.Button(
             row, text="导出筛选结果", command=self.export, style="Primary.TButton"
         ).pack(side="right", padx=(10, 0))
-        self.log_box = self.text_box(tab, 10, True)
+        ttk.Button(row, text="清空日志", command=self.clear_logs).pack(
+            side="right", padx=(10, 0)
+        )
+        panel = ttk.Frame(tab, style="Card.TFrame", padding=(14, 9))
+        panel.pack(fill="both", expand=True)
+        self.log_summary = ttk.Label(panel, style="Section.TLabel")
+        self.log_summary.pack(anchor="w", padx=9, pady=(5, 6))
+        self.log_box = self.text_box(panel, 10, True)
+        self.log_box.configure(spacing3=8)
         self.filter_log.trace_add("write", lambda *_: self.draw_logs())
 
     def filtered(self):
@@ -581,7 +799,31 @@ class Dashboard:
         )
 
     def draw_logs(self):
-        self.show_text(self.log_box, self.filtered() or "暂无符合条件的记录")
+        empty = "没有匹配的日志" if self.logs else "暂无日志"
+        content = self.filtered()
+        self.log_summary.configure(
+            text=f"运行记录   ·   {len(content.splitlines())} 条"
+        )
+        self.show_text(self.log_box, content or empty)
+
+    def clear_logs(self):
+        if not self.logs:
+            self.footer.configure(text="日志已经是空的。")
+            return
+        if not messagebox.askyesno(
+            "清空日志",
+            "要清空全部运行日志吗？\n\n包括筛选条件以外的记录。清空后无法撤销。\n等待中的任务、恢复记录和设置会保留。",
+            parent=self.root,
+            default="no",
+        ):
+            return
+        try:
+            self.service.clear_logs()
+            self.filter_log.set("")
+            self.update()
+            self.footer.configure(text="已清空运行日志，恢复任务和设置已保留。")
+        except Exception as exc:
+            self.error(exc)
 
     def export(self):
         content = self.filtered()
@@ -604,8 +846,10 @@ class Dashboard:
         ttk.Button(
             tab, text="保存设置", command=self.save_settings, style="Primary.TButton"
         ).pack(side="bottom", anchor="e")
-        row = ttk.Frame(tab)
-        row.pack(fill="x", pady=(0, 9))
+        options = ttk.Frame(tab, style="Card.TFrame", padding=(16, 10))
+        options.pack(fill="x", pady=(0, 12))
+        row = ttk.Frame(options, style="Panel.TFrame")
+        row.pack(fill="x", pady=(0, 6))
         for key, title in (
             ("autostart", "登录时启动"),
             ("launch", "恢复时允许启动 Codex"),
@@ -613,18 +857,18 @@ class Dashboard:
             ("dark", "深色模式"),
         ):
             self.toggles[key] = tk.BooleanVar()
-            ttk.Checkbutton(row, text=title, variable=self.toggles[key]).pack(
-                side="left", padx=(0, 20)
-            )
-        row = ttk.Frame(tab)
-        row.pack(fill="x", pady=(0, 9))
+            ttk.Checkbutton(
+                row, text=title, variable=self.toggles[key], style="Header.TCheckbutton"
+            ).pack(side="left", padx=(0, 20))
+        row = ttk.Frame(options, style="Panel.TFrame")
+        row.pack(fill="x")
         for key, title, lo, hi in (
             ("interval", "检查间隔（秒）", 10, 86400),
             ("concurrency", "最大并发恢复数", 1, 16),
         ):
             var = tk.StringVar()
             self.numbers[key] = (var, lo, hi, title)
-            ttk.Label(row, text=title).pack(side="left")
+            ttk.Label(row, text=title, style="Panel.TLabel").pack(side="left")
             ttk.Spinbox(row, from_=lo, to=hi, width=8, textvariable=var).pack(
                 side="left", padx=(6, 20)
             )
@@ -633,7 +877,7 @@ class Dashboard:
             ("include", "仅监控这些项目（每行一个路径，留空不限）"),
             ("exclude", "排除这些项目（每行一个路径）"),
         ):
-            ttk.Label(tab, text=title).pack(anchor="w")
+            ttk.Label(tab, text=title, style="Page.TLabel").pack(anchor="w")
             self.editors[key] = self.text_box(tab, 1)
             self.editors[key].master.pack_configure(fill="both", expand=True)
 
@@ -697,9 +941,13 @@ class Dashboard:
                 spec[0].set(settings[key])
             for key, box in self.editors.items():
                 box.insert("1.0", settings[key])
-        self.status.configure(text=snap["status"])
-        self.diagnostic.configure(text=snap.get("diagnostic") or "等待后台完成本轮检查")
-        self.version.configure(text=snap["version"])
+        info = snap.get("diagnostic", "")
+        if self.status != snap["status"] or self.diagnostic != info:
+            self.status, self.diagnostic = snap["status"], info
+            self.draw_banner()
+        self.version.configure(
+            text="   ·   ".join(t for t in ("v" + VERSION, snap["version"]) if t)
+        )
         for label, value in zip(self.values, snap["stats"]):
             label.configure(text=value)
         self.plan.configure(text=snap["plan"])
@@ -712,7 +960,7 @@ class Dashboard:
             self.draw_sessions()
         if initial or snap["logs"] != self.logs:
             self.logs = list(snap["logs"])
-            self.show_text(self.recent, "\n".join(self.logs[:8]) or "暂无恢复记录")
+            self.show_activity(snap.get("activity", []))
             self.draw_logs()
 
     def poll(self):

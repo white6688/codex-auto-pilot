@@ -1,12 +1,14 @@
-"""One scheduler owns the SQLite writer and the app-server connection."""
+"""One scheduler owns recovery and the app-server connection."""
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import winreg
+from contextlib import closing
 from pathlib import Path
 
 import psutil
@@ -168,6 +170,8 @@ class Service:
         self.version = ""
         self.worker = threading.Thread(target=self.supervise, daemon=True)
         self.last_check = 0
+        self.connection_failures = 0
+        self.last_error = ""
         self.last_notice = 0
         self.catalog_at = 0
         if not smoke:
@@ -178,6 +182,7 @@ class Service:
             view = dict(self.view, settings=self.settings.copy())
             if (
                 self.last_check
+                and not self.last_error
                 and time.time() - self.last_check > self.settings["interval"] + 90
             ):
                 view["status"] = "监控检查延迟 · 上次成功 " + fmt(self.last_check)
@@ -208,6 +213,53 @@ class Service:
     def refresh(self):
         self.catalog_at = 0
         self.wake.set()
+
+    def clear_logs(self):
+        # Clearing the visible history should not wait behind a network request.
+        with self.lock:
+            path = self.store.path.resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(path, uri=True, timeout=1)) as db, db:
+                db.execute("DELETE FROM audit")
+            self.view.update(logs=[], activity=[])
+
+    def connection_error(self, exc):
+        self.connection_failures += 1
+        method = exc.args[0] if isinstance(exc, RuntimeError) and exc.args else None
+        quota_error = method == "account/rateLimits/read"
+        now = time.time()
+        msg = (
+            "暂时读不到官方额度，已暂停提交"
+            if quota_error
+            else "连接或核验失败，正在重试"
+        )
+        reason = msg + " · " + (str(exc.args)[:80] if method else type(exc).__name__)
+        self.view.update(
+            status=msg,
+            plan="暂不可用",
+            windows=(),
+            diagnostic="上次检查成功  " + fmt(self.last_check),
+        )
+        if reason != self.last_error:
+            with self.store.db:
+                self.store.log(now, "", "WAITING_CLIENT", reason)
+            self.last_error = reason
+        # A failed usage read does not imply that the local server is dead.
+        if self.r and (not quota_error or self.connection_failures % 3 == 0):
+            self.r.close()
+            self.r = None
+
+    def checked(self):
+        self.last_check = time.time()
+        with self.store.db:
+            self.store.db.execute(
+                "INSERT OR REPLACE INTO heartbeat VALUES(1,?)", (self.last_check,)
+            )
+            if self.last_error:
+                self.store.log(
+                    self.last_check, "", "CONNECTED", "已重新连接并读取官方额度"
+                )
+        self.last_error = ""
+        self.connection_failures = 0
 
     def quota_changed(self):
         now = time.monotonic()
@@ -286,26 +338,18 @@ class Service:
                         )
                         self.catalog_at = 0
                     self.tick(time.time())
-                    self.last_check = time.time()
+                    self.checked()
                 except Exception as e:
-                    msg = "连接或核验失败，稍后复查 " + type(e).__name__
-                    if isinstance(e, RuntimeError):
-                        msg += " " + str(e.args)[:80]
-                    self.view.update(
-                        status=msg, plan="当前数据不可用", windows=(), diagnostic=""
-                    )
-                    with db:
-                        self.store.log(time.time(), "", "WAITING_CLIENT", msg)
-                    if self.r:
-                        self.r.close()
-                        self.r = None
+                    self.connection_error(e)
                 self.publish()
                 interval = self.settings["interval"]
+                if self.connection_failures:
+                    interval = (10, 30, 60, 120)[min(self.connection_failures - 1, 3)]
                 due = db.execute(
                     "SELECT MIN(due) FROM jobs WHERE state IN ('WAITING_QUOTA','WAITING_RETRY','WAITING_CLIENT','RESUMING','RESUME_UNCERTAIN','QUEUED','RUNNING') AND due>?",
                     (time.time(),),
                 ).fetchone()[0]
-                if due:
+                if due and not self.connection_failures:
                     interval = min(interval, max(5, due - time.time()))
                 # Check wall time in short slices even if a long sleep suspended this process.
                 deadline = time.time() + interval
@@ -872,12 +916,16 @@ class Service:
                     priority=priority,
                 )
             )
-        logs = [
-            f"{fmt(t)}  {tid[:12]}  {STATES.get(s, s)}  {reason}"
-            for t, tid, s, reason in db.execute(
-                "SELECT * FROM audit ORDER BY rowid DESC LIMIT 500"
+        with self.lock:
+            activity = [
+                (fmt(t), tid[:12], STATES.get(s, s), reason)
+                for t, tid, s, reason in db.execute(
+                    "SELECT * FROM audit ORDER BY rowid DESC LIMIT 500"
+                )
+            ]
+            self.view.update(
+                activity=activity, logs=["  ".join(row) for row in activity]
             )
-        ]
         total, verified = db.execute(
             "SELECT count(*),sum(verified) FROM jobs"
         ).fetchone()
@@ -885,7 +933,6 @@ class Service:
         pending = sum(j["state"] in SENT for j in current.values())
         self.view.update(
             sessions=sessions,
-            logs=logs,
             stats=(len(self.catalog), total, verified or 0, waiting, pending),
             version=self.version,
         )
